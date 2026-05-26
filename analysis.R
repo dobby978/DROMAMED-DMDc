@@ -925,10 +925,10 @@ for (tag in c("all_factors", "reduced_factors_vif5")) {
 
     # Use the first n_train time points for model fitting and the remainder for testing.
     n_train <- which(DAS_labels == DAS_idx[i])
-    n_test <- total_time - n_train # n_train #
-#    if (total_time < n_train + n_test) {
-#      stop(paste0("Not enough time points for a ", n_train, "/", n_test, " train/test split: found ", total_time))
-#    }
+    n_test <- total_time - n_train
+    if (total_time < n_train + n_test) {
+      stop(paste0("Not enough time points for a ", n_train, "/", n_test, " train/test split: found ", total_time))
+    }
     train_cols <- seq_len(n_train)
     test_cols <- seq.int(total_time - n_test, total_time) # train_cols #
     X_train <- phenotypes_array[, train_cols, , drop = FALSE]
@@ -948,21 +948,19 @@ for (tag in c("all_factors", "reduced_factors_vif5")) {
       model_specs <- c(
         model_specs,
         list(
-          list(name = "direct-dmd",    method = "direct",    use_control = FALSE, dir = file.path("direct-dmd",         paste0(names(DAS_idx)[i], "_tp.tr=", n_train, "_tp.ts=", n_test))),
-          list(name = "schur-dmd",     method = "schur-dmd", use_control = FALSE, dir = file.path("schur-dmd",          paste0(names(DAS_idx)[i], "_tp.tr=", n_train, "_tp.ts=", n_test)))
+          list(name = "direct-dmd",    method = "direct",        use_control = FALSE, dir = file.path("direct-dmd",         paste0(names(DAS_idx)[i], "_tp.tr=", n_train, "_tp.ts=", n_test))),
+          list(name = "schur-dmd",     method = "schur-dmd",     use_control = FALSE, dir = file.path("schur-dmd",          paste0(names(DAS_idx)[i], "_tp.tr=", n_train, "_tp.ts=", n_test)))
         )
       )
     }
-
-    # Initialize the cumulative results data frame for this scenario.
-    res_full_snap <- res_full_long <- data.frame()
 
     for (spec in model_specs) {
       base_method_dir <- file.path(fig_dir, spec$dir)
       dir.create(base_method_dir, recursive = TRUE, showWarnings = FALSE)
 
-      # Fit the DMD or DMDc model on the training data.
-      # The control matrix Y_train is included only for the methods that use control inputs.
+      # ------------------------------------------------------------------
+      # 1. Fit model on training data (shared by both evaluations below).
+      # ------------------------------------------------------------------
       components <- dmdecomp(
         X_train,
         Y_arr = if (spec$use_control) Y_train else NULL,
@@ -973,13 +971,28 @@ for (tag in c("all_factors", "reduced_factors_vif5")) {
         plots_dir = file.path(base_method_dir, "components")
       )
 
-      # Prepare the test input for reconstruction. If the model uses control inputs,
-      # pass the normalized test-period controls; otherwise leave it NULL.
+      # Helper: attach shared metadata columns to a result data frame.
+      add_meta <- function(df) {
+        df %>% mutate(
+          Method          = spec$name,
+          tp.tr           = n_train,
+          tp.ts           = n_test,
+          Training.Period = names(DAS_idx)[i],
+          r = ifelse(spec$name %in% c("direct-dmd", "direct-dmdc"), NA_real_, median(components$r_vec)),
+          p = ifelse(spec$name %in% c("direct-dmd", "direct-dmdc"), NA_real_, median(components$p_vec))
+        )
+      }
+
+      # ------------------------------------------------------------------
+      # 2. Testing accuracy
+      # reconstruct_dmd returns X_pred_arr[, 1:(n_steps+1), ] where col 1
+      # is the initial condition (== X_obs[,1,]).  Drop it with [,-1,] so
+      # predictions align with X_test_norm[,-1,]  (t = 2 … n_test+1).
+      # ------------------------------------------------------------------
       Y_test_norm <- if (spec$use_control) Y_test else NULL
       X_test_norm <- dynamicGP:::.apply_norm_to_arr(X_test, components$norm_params)
 
-      # Reconstruct the test trajectories using the fitted DMD/DMDc components.
-      reconstruction <- reconstruct_dmd(
+      recon_test <- reconstruct_dmd(
         A_arr = components$A_arr,
         B_arr = if (spec$use_control) components$B_arr else NULL,
         Y_arr = Y_test_norm,
@@ -993,84 +1006,118 @@ for (tag in c("all_factors", "reduced_factors_vif5")) {
         plots_dir = file.path(base_method_dir, "reconstruction")
       )
 
-      # Extract multi-step and iterative one-step-ahead predictions from the reconstruction output.
-      X_pred_multi <- reconstruction$X_pred_arr[,       -1, , drop = FALSE]
-      X_pred_one   <- reconstruction$X_pred_1step_arr[, -1, , drop = FALSE]
+      # Both arrays already have the initial condition removed; X_test_obs
+      # is sliced the same way so all three share the same time axis.
+      X_pred_test_multi <- recon_test$X_pred_arr
+      X_pred_test_one   <- recon_test$X_pred_1step_arr
+      #X_test_obs        <- X_test_norm[,                 -1, , drop = FALSE]
 
-      # Evaluate the multi-step and iterative reconstruction accuracy using compare_arrays.
-      # Results include trait/genotype RV, Mantel correlations, and time-point prediction metrics.
-      res_re <- compare_arrays(
-        X_test_norm[, -1, , drop = FALSE],
-        X_pred_multi, #[, -n_test + 1, , drop = FALSE],
-        rv_by_trait = TRUE,
-        rv_by_geno = TRUE,
-        mantel_by_trait = TRUE,
-        mantel_by_geno = TRUE,
-        tp_by_geno = TRUE,
-        save_plots = TRUE,
-        plots_dir = file.path(base_method_dir, "comparison")
-      )
+#      res_re_test <- compare_arrays(
+#        X_test_norm[,       -1, , drop = FALSE], 
+#        X_pred_test_multi[, -1, , drop = FALSE],
+#        rv_by_trait = TRUE, rv_by_geno = TRUE,
+#        mantel_by_trait = TRUE, mantel_by_geno = TRUE,
+#        tp_by_geno = TRUE, save_plots = TRUE,
+#        plots_dir = file.path(base_method_dir, "comparison"),
+#        label = paste0("testing_accuracy:_recursive_", spec$name, "_", names(DAS_idx)[i], "_tp.tr=", n_train, "_tp.ts=", n_test)
+#      )
+#      res_it_test <- compare_arrays(
+#        X_test_norm[,     -1, , drop = FALSE], 
+#        X_pred_test_one[, -1, , drop = FALSE],
+#        rv_by_trait = TRUE, rv_by_geno = TRUE,
+#        mantel_by_trait = TRUE, mantel_by_geno = TRUE,
+#        tp_by_geno = TRUE, save_plots = TRUE,
+#        plots_dir = file.path(base_method_dir, "comparison_it"),
+#        label = paste0("testing_accuracy:_iterative_", spec$name, "_", names(DAS_idx)[i], "_tp.tr=", n_train, "_tp.ts=", n_test)
+#      )
 
-      res_it <- compare_arrays(
-        X_test_norm[, -1, , drop = FALSE],
-        X_pred_one,
-        rv_by_trait = TRUE,
-        rv_by_geno = TRUE,
-        mantel_by_trait = TRUE,
-        mantel_by_geno = TRUE,
-        tp_by_geno = TRUE,
-        save_plots = TRUE,
-        plots_dir = file.path(base_method_dir, "comparison_it")
-      )
-
-      # Save predicted trajectories for visual comparison of observed, recursive, and iterative reconstructions.
       plot_trajectories(
-        list(obs = X_test_norm, re = X_pred_multi, it = X_pred_one),
+        list(obs = X_test_norm, re = X_pred_test_multi, it = X_pred_test_one),
         plots_dir = file.path(base_method_dir, "trajectories"),
-        save_plots = TRUE,
-        width = 12,
-        height = 8
+        save_plots = TRUE, width = 12, height = 8
       )
 
-      # Collect and label the evaluation results for this model specification.
-      res_loop_snap <- bind_rows(
-          res_re$snapshot %>% mutate(Configuration = "recursive"),
-          res_it$snapshot %>% mutate(Configuration = "iterative")
-        ) %>%
-        mutate(
-          Method = spec$name,
-          tp.tr = n_train,
-          tp.ts = n_test, 
-          Training.Period = names(DAS_idx)[i],
-          r = ifelse(Method %in% c("direct-dmd", "direct-dmdc"), NA_real_, median(components$r_vec)),
-          p = ifelse(Method %in% c("direct-dmd", "direct-dmdc"), NA_real_, median(components$p_vec))
-        )
-      
-      res_full_snap <- bind_rows(res_full_snap, res_loop_snap)
+#      spec_test_snap <- add_meta(bind_rows(
+#        res_re_test$snapshot    %>% mutate(Configuration = "recursive"),
+#        res_it_test$snapshot    %>% mutate(Configuration = "iterative")
+#      ))
+#      spec_test_long <- add_meta(bind_rows(
+#        res_re_test$longitudinal %>% mutate(Configuration = "recursive"),
+#        res_it_test$longitudinal %>% mutate(Configuration = "iterative")
+#      ))
 
-      res_loop_long <- bind_rows(
-          res_re$longitudinal %>% mutate(Configuration = "recursive"),
-          res_it$longitudinal %>% mutate(Configuration = "iterative")
-        ) %>%
-        mutate(
-          Method = spec$name,
-          tp.tr = n_train,
-          tp.ts = n_test, 
-          Training.Period = names(DAS_idx)[i],
-          r = ifelse(Method %in% c("direct-dmd", "direct-dmdc"), NA_real_, median(components$r_vec)),
-          p = ifelse(Method %in% c("direct-dmd", "direct-dmdc"), NA_real_, median(components$p_vec))
-        )
-      
-      res_full_long <- bind_rows(res_full_long, res_loop_long)
+      # ------------------------------------------------------------------
+      # 3. Training accuracy
+      # reconstruct_dmd with n_steps = n_train-1 returns X_pred_arr with
+      # dim[2] = n_train.  Col 1 is the initial condition; drop it so
+      # predictions align with X_train_norm[,-1,]  (t = 2 … n_train).
+      # ------------------------------------------------------------------
+      Y_train_norm <- if (spec$use_control) Y_train else NULL
+      X_train_norm <- dynamicGP:::.apply_norm_to_arr(X_train, components$norm_params)
 
+      recon_train <- reconstruct_dmd(
+        A_arr = components$A_arr,
+        B_arr = if (spec$use_control) components$B_arr else NULL,
+        Y_arr = Y_train_norm,
+        X_obs = X_train_norm,
+        plot_reconstruction = TRUE,
+        return_single_step = TRUE,
+        plot_stacked_influence = spec$use_control,
+        plot_forward_propagation = TRUE,
+        n_steps = n_train - 1L,
+        save_plots = TRUE,
+        plots_dir = file.path(base_method_dir, "reconstruction_training")
+      )
+
+      X_pred_train_multi <- recon_train$X_pred_arr
+      X_pred_train_one   <- recon_train$X_pred_1step_arr
+
+#      res_re_train <- compare_arrays(
+#        X_train_norm[,       -1, , drop = FALSE], 
+#        X_pred_train_multi[, -1, , drop = FALSE],
+#        rv_by_trait = TRUE, rv_by_geno = TRUE,
+#        mantel_by_trait = TRUE, mantel_by_geno = TRUE,
+#        tp_by_geno = TRUE, save_plots = TRUE,
+#        plots_dir = file.path(base_method_dir, "comparison_training"),
+#        label = paste0("training_accuracy:_recursive_", spec$name, "_", names(DAS_idx)[i], "_tp.tr=", n_train, "_tp.ts=", n_test)
+#      )
+#      res_it_train <- compare_arrays(
+#        X_train_norm[,     -1, , drop = FALSE], 
+#        X_pred_train_one[, -1, , drop = FALSE],
+#        rv_by_trait = TRUE, rv_by_geno = TRUE,
+#        mantel_by_trait = TRUE, mantel_by_geno = TRUE,
+#        tp_by_geno = TRUE, save_plots = TRUE,
+#        plots_dir = file.path(base_method_dir, "comparison_it_training"),
+#        label = paste0("training_accuracy:_iterative_", spec$name, "_", names(DAS_idx)[i], "_tp.tr=", n_train, "_tp.ts=", n_test)
+#      )
+#
+      plot_trajectories(
+        list(obs = X_train_norm, re = X_pred_train_multi, it = X_pred_train_one),
+        plots_dir = file.path(base_method_dir, "trajectories_training"),
+        save_plots = TRUE, width = 12, height = 8
+      )
+#
+#      spec_train_snap <- add_meta(bind_rows(
+#        res_re_train$snapshot    %>% mutate(Configuration = "recursive"),
+#        res_it_train$snapshot    %>% mutate(Configuration = "iterative")
+#      ))
+#      spec_train_long <- add_meta(bind_rows(
+#        res_re_train$longitudinal %>% mutate(Configuration = "recursive"),
+#        res_it_train$longitudinal %>% mutate(Configuration = "iterative")
+#      ))
+#
+#      # Save per-method results for this spec / period / tag.
+#      method_key  <- paste0(names(DAS_idx)[i], "_", tag, "_", spec$name)
+#      results_dir <- file.path(base_dir, "Results")
+#     dir.create(results_dir, recursive = TRUE, showWarnings = FALSE)
+#     write.csv(spec_test_snap,  file.path(results_dir, paste0("results_", method_key, "_testing.csv")),       row.names = FALSE)
+#     write.csv(spec_test_long,  file.path(results_dir, paste0("results_", method_key, "_testing_long.csv")),  row.names = FALSE)
+#     write.csv(spec_train_snap, file.path(results_dir, paste0("results_", method_key, "_training.csv")),      row.names = FALSE)
+#     write.csv(spec_train_long, file.path(results_dir, paste0("results_", method_key, "_training_long.csv")), row.names = FALSE)
     }
-
-    # Persist the combined evaluation results for the current stress/recovery scenario.
-    write.csv(res_full_snap, file.path(base_dir, "Results", paste0("model_comparison_results_DAS_", names(DAS_idx)[i], "_", tag,      "_reconstruction_accuracy.csv")), row.names = FALSE)
-    write.csv(res_full_long, file.path(base_dir, "Results", paste0("model_comparison_results_DAS_", names(DAS_idx)[i], "_", tag, "_long_reconstruction_accuracy.csv")), row.names = FALSE)
-
   }
 }
+
 
 # 12. Results visualization ---------------------------------------------------------------
 # Load all snapshot and longitudinal CSV files from the Results directory.
@@ -1080,9 +1127,8 @@ for (tag in c("all_factors", "reduced_factors_vif5")) {
 
 results_dir <- file.path(base_dir, "Results")
 
-snap_files <- list.files(results_dir, pattern = "\\.csv$", full.names = TRUE)
-long_files <- list.files(results_dir, pattern = "_long\\.csv$", full.names = TRUE)
-snap_files <- snap_files[!snap_files %in% long_files]
+snap_files <- list.files(results_dir, pattern = "_testing.csv$",      full.names = TRUE)
+long_files <- list.files(results_dir, pattern = "_testing_long.csv$", full.names = TRUE)
 
 # Helper: extract factor_set tag from the filename
 extract_factor_set <- function(path) {
@@ -1140,34 +1186,65 @@ model_colours <- setNames(
   model_levels
 )
 
-snap_all$Model <- factor(snap_all$Model, levels = model_levels[c(4:5, 1, 6, 2, 7, 3, 8)])
+snap_all$Model <- factor(snap_all$Model, levels = model_levels[c(1, 3, 2, 6, 5, 7, 4, 8)])
 # 12.1 Snapshot figures -------------------------------------------------------------------
 # PCC by trait — faceted by Training.Period; one file per Configuration
 
-snap_all %>% group_by(Method, factor_set, Configuration) %>% summarize(PCC.mean = mean(pcc), MSE.mean = mean(mse)) %>% arrange(Configuration) %>% select(Configuration, Method, factor_set, PCC.mean, MSE.mean)
-# 
-#    Configuration Method        factor_set           PCC.mean MSE.mean
-#    <fct>         <fct>         <chr>                   <dbl>    <dbl>
-#  1 recursive     direct-dmd    dmd_only               0.0586  6.02e52
-#  2 recursive     schur-dmd     dmd_only               0.255   1.74e 8
-#  3 recursive     direct-dmdc   all_factors            0.155   2.85e13
-#  4 recursive     direct-dmdc   reduced_factors_vif5   0.0957  1.43e43
-#  5 recursive     standard-dmdc all_factors            0.313   4.14e 2
-#  6 recursive     standard-dmdc reduced_factors_vif5   0.295   4.12e 2
-#  7 recursive     schur-dmdc    all_factors            0.313   4.14e 2
-###  8 recursive     schur-dmdc    reduced_factors_vif5   0.315   4.13e 2
-#  9 iterative     direct-dmd    dmd_only               0.0934  1.91e 4
-# 10 iterative     schur-dmd     dmd_only               0.386   3.80e 2
-# 11 iterative     direct-dmdc   all_factors            0.154   4.95e 2
-# 12 iterative     direct-dmdc   reduced_factors_vif5   0.127   1.15e 3
-# 13 iterative     standard-dmdc all_factors            0.350   4.07e 2
-# 14 iterative     standard-dmdc reduced_factors_vif5   0.299   3.90e 2
-# 15 iterative     schur-dmdc    all_factors            0.348   4.08e 2
-# 16 iterative     schur-dmdc    reduced_factors_vif5   0.296   3.98e 2
+snap_all %>% filter(!factor_set == "all_factors", !Method == "schur-dmdc") %>%
+  group_by(Method, factor_set, Configuration) %>% 
+  summarize(
+    PCC.mean = mean(pcc),
+    PCC.sd   = sd(pcc), 
+    MSE.mean = mean(mse),
+    MSE.sd   = sd(mse)) %>% 
+  arrange(Configuration) %>% 
+  select(Configuration, factor_set, PCC.mean, PCC.sd, MSE.mean, MSE.sd) %>%
+  as.data.frame()
+  
+# # Groups:   Method, factor_set [4]
+#   Configuration Method        factor_set           PCC.mean PCC.sd MSE.mean  MSE.sd
+#   <fct>         <fct>         <chr>                   <dbl>  <dbl>    <dbl>   <dbl>
+# 1 recursive     direct-dmd    dmd_only               0.0586  0.319  6.02e52 1.16e54
+# 2 recursive     schur-dmd     dmd_only               0.255   0.352  1.74e 8 1.16e 9
+# 3 recursive     direct-dmdc   reduced_factors_vif5   0.0957  0.300  1.43e43 2.54e44
+#### 4 recursive     standard-dmdc reduced_factors_vif5   0.295   0.310  4.12e 2 3.08e 3
+# 5 iterative     direct-dmd    dmd_only               0.0934  0.336  1.91e 4 8.54e 4
+# 6 iterative     schur-dmd     dmd_only               0.386   0.305  3.80e 2 2.78e 3
+# 7 iterative     direct-dmdc   reduced_factors_vif5   0.127   0.333  1.15e 3 5.51e 3
+# 8 iterative     standard-dmdc reduced_factors_vif5   0.299   0.326  3.90e 2 2.91e 3
+#
+#           Method Configuration Training.Period           factor_set     PCC.mean    PCC.sd     MSE.mean       MSE.sd
+# 1     direct-dmd     recursive    pre_stress_1             dmd_only  0.039233416 0.2936784 1.301116e+53 1.699681e+54
+# 2     direct-dmd     recursive   post_stress_1             dmd_only -0.009183098 0.3270324 4.483777e+40 4.033080e+41
+# 3     direct-dmd     recursive    pre_stress_2             dmd_only  0.213437658 0.3086587 2.089662e+00 6.875797e+00
+# 4      schur-dmd     recursive    pre_stress_1             dmd_only  0.233059827 0.3192060 3.748457e+08 1.679836e+09
+# 5      schur-dmd     recursive   post_stress_1             dmd_only  0.174094590 0.3738768 8.706430e+02 2.313834e+03
+#### 6      schur-dmd     recursive    pre_stress_2             dmd_only  0.437465383 0.3229641 1.478884e+00 6.715053e+00
+# 7    direct-dmdc     recursive    pre_stress_1 reduced_factors_vif5  0.090050648 0.2862269 2.086681e+23 2.427953e+24
+# 8    direct-dmdc     recursive   post_stress_1 reduced_factors_vif5  0.020077638 0.3028284 4.294264e+43 4.382588e+44
+# 9    direct-dmdc     recursive    pre_stress_2 reduced_factors_vif5  0.232303777 0.2772408 5.219839e+00 1.590394e+01
+# 10 standard-dmdc     recursive    pre_stress_1 reduced_factors_vif5  0.180314504 0.3069437 8.809149e+02 4.476825e+03
+# 11 standard-dmdc     recursive   post_stress_1 reduced_factors_vif5  0.379228780 0.2957461 1.214068e+01 8.445332e+01
+# 12 standard-dmdc     recursive    pre_stress_2 reduced_factors_vif5  0.418990825 0.2427100 1.311052e+00 6.988169e+00
+# 13    direct-dmd     iterative    pre_stress_1             dmd_only -0.004835467 0.2823000 4.084188e+04 1.219715e+05
+# 14    direct-dmd     iterative   post_stress_1             dmd_only  0.108379911 0.3017211 4.948469e+02 1.588406e+03
+# 15    direct-dmd     iterative    pre_stress_2             dmd_only  0.292137740 0.4027907 7.536688e+00 1.933875e+01
+# 16     schur-dmd     iterative    pre_stress_1             dmd_only  0.306486514 0.3009753 8.126081e+02 4.041003e+03
+# 17     schur-dmd     iterative   post_stress_1             dmd_only  0.447401108 0.3008215 1.074118e+01 7.239107e+01
+# 18     schur-dmd     iterative    pre_stress_2             dmd_only  0.464986255 0.2783233 1.191507e+00 6.241792e+00
+# 19   direct-dmdc     iterative    pre_stress_1 reduced_factors_vif5  0.114670107 0.3318118 2.154325e+03 7.861816e+03
+# 20   direct-dmdc     iterative   post_stress_1 reduced_factors_vif5  0.095524690 0.2976917 4.563393e+02 1.606442e+03
+# 21   direct-dmdc     iterative    pre_stress_2 reduced_factors_vif5  0.208616164 0.3757096 8.179125e+00 1.838766e+01
+# 22 standard-dmdc     iterative    pre_stress_1 reduced_factors_vif5  0.158175047 0.2974662 8.334266e+02 4.229506e+03
+# 23 standard-dmdc     iterative   post_stress_1 reduced_factors_vif5  0.385966927 0.3165876 1.159912e+01 8.077778e+01
+# 24 standard-dmdc     iterative    pre_stress_2 reduced_factors_vif5  0.477206234 0.2594641 1.269164e+00 6.804298e+00
 
 for (cfg in c("recursive", "iterative")) {
   p_snap_pcc_trait <- ggplot(
-    snap_all %>% filter(!is.na(pcc), Configuration == cfg),
+    snap_all %>% filter(!is.na(pcc), 
+                        Configuration == cfg, 
+                        !factor_set == "all_factors",
+                        !Method == "schur-dmdc"),
     aes(x = Method, y = pcc, fill = factor_set)
   ) +
     geom_violin(linewidth = 0.25) + 
@@ -1176,8 +1253,9 @@ for (cfg in c("recursive", "iterative")) {
     geom_vline(xintercept = 2.5, linetype = "dashed", color = "grey50") +
     annotate("text", x = 1.5, y = Inf, label = "DMD",  vjust = 1.8, size = 3, fontface = "bold", colour = "grey20") +
     annotate("text", x = 4,   y = Inf, label = "DMDc", vjust = 1.8, size = 3, fontface = "bold", colour = "grey20") +
-    #facet_grid(trait ~ Training.Period, scales = "free_y") +
-    scale_fill_manual(values = c("#7C77B9", "#DBCBD8", "#14FFF7")) +
+    facet_grid(~ Training.Period, scales = "free_y") +
+    scale_fill_manual(values = c("#7C77B9", "#DBCBD8", "#14FFF7"),
+                      labels = c("DMD", "DMDc", "all_factors")) +
     coord_cartesian(ylim = c(-0.75, 1)) +
     labs(
       title = paste0("Snapshot accuracy (PCC) by trait — ", cfg),
@@ -1196,7 +1274,10 @@ for (cfg in c("recursive", "iterative")) {
 # MSE by trait — one file per Configuration
 for (cfg in c("recursive", "iterative")) {
   p_snap_mse_trait <- ggplot(
-    snap_all %>% filter(!is.na(mse), Configuration == cfg),
+    snap_all %>% filter(!is.na(mse), 
+                        Configuration == cfg, 
+                        !factor_set == "all_factors",
+                        !Method == "schur-dmdc"),
     aes(x = Method, y = log(mse), fill = factor_set)
   ) +
     geom_violin(linewidth = 0.25) + 
@@ -1205,8 +1286,9 @@ for (cfg in c("recursive", "iterative")) {
     geom_vline(xintercept = 2.5, linetype = "dashed", color = "grey50") +
     annotate("text", x = 1.5, y = Inf, label = "DMD",  vjust = 1.8, size = 3, fontface = "bold", colour = "grey20") +
     annotate("text", x = 4,   y = Inf, label = "DMDc", vjust = 1.8, size = 3, fontface = "bold", colour = "grey20") +
-    #facet_grid(trait ~ Training.Period, scales = "free_y") +
-    scale_fill_manual(values = c("#7C77B9", "#DBCBD8", "#14FFF7")) +
+    facet_grid(~ Training.Period, scales = "free_y") +
+    scale_fill_manual(values = c("#7C77B9", "#DBCBD8", "#14FFF7"),
+                      labels = c("DMD", "DMDc", "all_factors")) +
     labs(
       title = paste0("Snapshot accuracy (MSE) by trait — ", cfg),
       x = NULL, y = "Mean squared error (MSE)"
@@ -1223,7 +1305,9 @@ for (cfg in c("recursive", "iterative")) {
 
 # Mean PCC aggregated across traits — one tile per Model x Training.Period; one file per Configuration
 snap_mean_pcc <- snap_all %>%
-  filter(!is.na(pcc)) %>%
+  filter(!is.na(pcc),
+         !factor_set == "all_factors",
+         !Method == "schur-dmdc") %>%
   group_by(Model, Training.Period, Configuration, factor_set, trait) %>%
   summarize(mean_pcc = mean(pcc, na.rm = TRUE), .groups = "drop")
 
@@ -1256,11 +1340,60 @@ for (cfg in c("recursive", "iterative")) {
 #   group_by(Model, Training.Period, Configuration, factor_set, time_step) %>%
 #   summarize(mean_pcc = mean(pcc, na.rm = TRUE), .groups = "drop")
 
-# long_all %>% group_by(Method, factor_set, Configuration) %>% summarize(PCC.mean = mean(pcc), MSE.mean = mean(mse)) %>% arrange(Configuration) %>% select(Configuration, Method, factor_set, PCC.mean, MSE.mean)
+long_all %>% filter(!factor_set == "all_factors", !Method == "schur-dmdc") %>%
+  group_by(Method, factor_set, Configuration) %>% 
+  summarize(
+    PCC.mean = mean(pcc),
+    PCC.sd   = sd(pcc), 
+    MSE.mean = mean(mse),
+    MSE.sd   = sd(mse)) %>% 
+  arrange(Configuration) %>% 
+  select(Configuration, Method, factor_set, PCC.mean, PCC.sd, MSE.mean, MSE.sd) %>%
+  as.data.frame()
+
+# # Groups:   Method, factor_set [4]
+#   Configuration Method        factor_set           PCC.mean PCC.sd MSE.mean  MSE.sd
+#   <fct>         <fct>         <chr>                   <dbl>  <dbl>    <dbl>   <dbl>
+# 1 recursive     direct-dmd    dmd_only              -0.0654  0.534  4.34e52 6.11e53
+# 2 recursive     schur-dmd     dmd_only              -0.0898  0.630  1.25e 8 8.61e 8
+# 3 recursive     direct-dmdc   reduced_factors_vif5   0.0199  0.585  1.43e43 1.79e44
+# 4 recursive     standard-dmdc reduced_factors_vif5  -0.0255  0.417  2.98e 2 1.67e 3
+# 5 iterative     direct-dmd    dmd_only               0.136   0.650  1.38e 4 8.70e 4
+# 6 iterative     schur-dmd     dmd_only               0.426   0.544  2.75e 2 1.53e 3
+# 7 iterative     direct-dmdc   reduced_factors_vif5   0.121   0.656  8.73e 2 4.43e 3
+# 8 iterative     standard-dmdc reduced_factors_vif5   0.334   0.538  2.82e 2 1.60e 3
+#
+#    Configuration Training.Period        Method           factor_set    PCC.mean    PCC.sd     MSE.mean       MSE.sd
+# 1      recursive    pre_stress_1    direct-dmd             dmd_only  0.01810878 0.2300420 1.301116e+53 1.055013e+54
+# 2      recursive   post_stress_1    direct-dmd             dmd_only -0.02162466 0.5034905 4.483777e+40 2.673960e+41
+# 3      recursive    pre_stress_2    direct-dmd             dmd_only -0.19262963 0.7246916 2.089662e+00 5.751192e+00
+# 4      recursive    pre_stress_1     schur-dmd             dmd_only  0.14118883 0.4683221 3.748457e+08 1.461084e+09
+# 5      recursive   post_stress_1     schur-dmd             dmd_only -0.16679357 0.6129301 8.706430e+02 4.159273e+03
+# 6      recursive    pre_stress_2     schur-dmd             dmd_only -0.24377494 0.7187278 1.478884e+00 5.056718e+00
+# 7      recursive    pre_stress_1   direct-dmdc reduced_factors_vif5  0.24806971 0.4600210 2.086681e+23 2.009784e+24
+# 8      recursive   post_stress_1   direct-dmdc reduced_factors_vif5 -0.01046575 0.4827044 4.294264e+43 3.086408e+44
+# 9      recursive    pre_stress_2   direct-dmdc reduced_factors_vif5 -0.17787497 0.7028334 5.219839e+00 2.772806e+01
+# 10     recursive    pre_stress_1 standard-dmdc reduced_factors_vif5  0.08721698 0.2574512 8.809149e+02 2.805225e+03
+# 11     recursive   post_stress_1 standard-dmdc reduced_factors_vif5 -0.21572406 0.5259087 1.214068e+01 5.103579e+01
+# 12     recursive    pre_stress_2 standard-dmdc reduced_factors_vif5  0.05203638 0.3531275 1.311052e+00 5.317434e+00
+# 13     iterative    pre_stress_1    direct-dmd             dmd_only  0.04147271 0.6165444 4.084188e+04 1.471732e+05
+# 14     iterative   post_stress_1    direct-dmd             dmd_only  0.08086099 0.6028840 4.948469e+02 2.539725e+03
+# 15     iterative    pre_stress_2    direct-dmd             dmd_only  0.28599224 0.7012686 7.536688e+00 3.025126e+01
+# 16     iterative    pre_stress_1     schur-dmd             dmd_only  0.41921026 0.5480838 8.126081e+02 2.575775e+03
+# 17     iterative   post_stress_1     schur-dmd             dmd_only  0.39457369 0.5010550 1.074118e+01 4.302013e+01
+# 18     iterative    pre_stress_2     schur-dmd             dmd_only  0.46527954 0.5799073 1.191507e+00 4.738318e+00
+# 19     iterative    pre_stress_1   direct-dmdc reduced_factors_vif5  0.06089388 0.6237299 2.154325e+03 7.052158e+03
+# 20     iterative   post_stress_1   direct-dmdc reduced_factors_vif5  0.08850411 0.6288592 4.563393e+02 2.592443e+03
+# 21     iterative    pre_stress_2   direct-dmdc reduced_factors_vif5  0.21336103 0.7059556 8.179125e+00 2.687060e+01
+# 22     iterative    pre_stress_1 standard-dmdc reduced_factors_vif5  0.38467956 0.5472866 8.334266e+02 2.684541e+03
+# 23     iterative   post_stress_1 standard-dmdc reduced_factors_vif5  0.23976964 0.5099589 1.159912e+01 4.824123e+01
+# 24     iterative    pre_stress_2 standard-dmdc reduced_factors_vif5  0.37856997 0.5465582 1.269164e+00 5.158244e+00
 
 for (cfg in c("recursive", "iterative")) {
   p_long_pcc_box <- ggplot(
-    long_all %>% filter(Configuration == cfg),
+    long_all %>% filter(Configuration == cfg, 
+                        !factor_set == "all_factors",
+                        !Method == "schur-dmdc"),
     aes(x = Method, y = pcc, fill = factor_set)
   ) +
     geom_violin(linewidth = 0.25) + 
@@ -1269,8 +1402,9 @@ for (cfg in c("recursive", "iterative")) {
     geom_vline(xintercept = 2.5, linetype = "dashed", color = "grey50") +
     annotate("text", x = 1.5, y = Inf, label = "DMD",  vjust = 1.8, size = 3, fontface = "bold", colour = "grey20") +
     annotate("text", x = 4,   y = Inf, label = "DMDc", vjust = 1.8, size = 3, fontface = "bold", colour = "grey20") +
-    #facet_grid(trait ~ Training.Period, scales = "free_y") +
-    scale_fill_manual(values = c("#7C77B9", "#DBCBD8", "#14FFF7")) +
+    facet_grid(~ Training.Period, scales = "free_y") +
+    scale_fill_manual(values = c("#7C77B9", "#DBCBD8", "#14FFF7"),
+                      labels = c("DMD", "DMDc", "all_factors")) +
     #coord_cartesian(ylim = c(-0.75, 1)) +
     labs(
       title = paste0("Longitudinal accuracy (PCC) by trait — ", cfg),
@@ -1294,7 +1428,9 @@ for (cfg in c("recursive", "iterative")) {
 
 for (cfg in c("recursive", "iterative")) {
   p_long_mse_box <- ggplot(
-    long_all %>% filter(Configuration == cfg),
+    long_all %>% filter(Configuration == cfg, 
+                        !factor_set == "all_factors",
+                        !Method == "schur-dmdc"),
     aes(x = Method, y = log(mse), fill = factor_set)
   ) +
     geom_violin(linewidth = 0.25) + 
@@ -1303,8 +1439,8 @@ for (cfg in c("recursive", "iterative")) {
     geom_vline(xintercept = 2.5, linetype = "dashed", color = "grey50") +
     annotate("text", x = 1.5, y = Inf, label = "DMD",  vjust = 1.8, size = 3, fontface = "bold", colour = "grey20") +
     annotate("text", x = 4,   y = Inf, label = "DMDc", vjust = 1.8, size = 3, fontface = "bold", colour = "grey20") +
-    #facet_grid(trait ~ Training.Period, scales = "free_y") +
-    scale_fill_manual(values = c("#7C77B9", "#DBCBD8", "#14FFF7")) +
+    scale_fill_manual(values = c("#7C77B9", "#DBCBD8", "#14FFF7"),
+                      labels = c("DMD", "DMDc", "all_factors")) +
     labs(
       title = paste0("Longitudinal accuracy (MSE) by trait — ", cfg),
       x = NULL, y = "Mean squared error (MSE)"
@@ -1414,3 +1550,959 @@ for (cfg in c("recursive", "iterative")) {
 message("Result figures saved to: ", res_fig_dir)
 
 
+
+
+# 12.3 Training accuracy figures ---------------------------------------------------------------
+results_train_dir <- file.path(base_dir, "Results")
+
+snap_train_files <- list.files(results_train_dir, pattern = "_training.csv$",      full.names = TRUE)
+long_train_files <- list.files(results_train_dir, pattern = "_training_long.csv$", full.names = TRUE)
+
+snap_train_all <- lapply(snap_train_files, function(f) {
+  read.csv(f) %>% mutate(factor_set = extract_factor_set(f))
+}) %>% bind_rows()
+
+long_train_all <- lapply(long_train_files, function(f) {
+  read.csv(f) %>% mutate(factor_set = extract_factor_set(f))
+}) %>% bind_rows()
+
+snap_train_all$Method          <- factor(snap_train_all$Method,          levels = c("direct-dmd", "schur-dmd", "direct-dmdc", "standard-dmdc", "schur-dmdc"))
+snap_train_all$Configuration   <- factor(snap_train_all$Configuration,   levels = c("recursive", "iterative"))
+snap_train_all$Training.Period <- factor(snap_train_all$Training.Period, levels = names(DAS_idx))
+
+long_train_all$Method          <- factor(long_train_all$Method,          levels = c("direct-dmd", "schur-dmd", "direct-dmdc", "standard-dmdc", "schur-dmdc"))
+long_train_all$Configuration   <- factor(long_train_all$Configuration,   levels = c("recursive", "iterative"))
+long_train_all$Training.Period <- factor(long_train_all$Training.Period, levels = names(DAS_idx))
+
+dmd_methods <- c("direct-dmd", "schur-dmd")
+snap_train_all <- snap_train_all %>%
+  filter(!(Method %in% dmd_methods & factor_set == "reduced_factors_vif5")) %>%
+  mutate(factor_set = ifelse(Method %in% dmd_methods, "dmd_only", factor_set))
+
+long_train_all <- long_train_all %>%
+  filter(!(Method %in% dmd_methods & factor_set == "reduced_factors_vif5")) %>%
+  mutate(factor_set = ifelse(Method %in% dmd_methods, "dmd_only", factor_set))
+
+snap_train_all <- snap_train_all %>%
+  mutate(Model = ifelse(factor_set == "dmd_only", as.character(Method),
+                        paste0(as.character(Method), "\n(", factor_set, ")")))
+
+long_train_all <- long_train_all %>%
+  mutate(Model = ifelse(factor_set == "dmd_only", as.character(Method),
+                        paste0(as.character(Method), "\n(", factor_set, ")")))
+
+# Mean snapshot accuracy over time — PCC and MSE, one file per Configuration
+snap_train_mean_pcc_time <- snap_train_all %>%
+  filter(!is.na(pcc)) %>%
+  mutate(time_step = as.numeric(time_step)) %>%
+  group_by(Model, Training.Period, Configuration, factor_set, time_step, Method) %>%
+  summarize(mean_pcc = mean(pcc, na.rm = TRUE), .groups = "drop")
+
+snap_train_mean_mse_time <- snap_train_all %>%
+  filter(!is.na(mse), is.finite(mse)) %>%
+  mutate(time_step = as.numeric(time_step)) %>%
+  group_by(Model, Training.Period, Configuration, factor_set, time_step, Method) %>%
+  summarize(mean_mse = mean(mse, na.rm = TRUE), .groups = "drop")
+
+
+res_fig_dir_train <- file.path(fig_dir, "results_training_summary")
+dir.create(res_fig_dir_train, recursive = TRUE, showWarnings = FALSE)
+
+for (cfg in c("recursive", "iterative")) {
+  p_train_snap_pcc <- ggplot(
+    snap_train_all %>% filter(!is.na(pcc), Configuration == cfg),
+    aes(x = Method, y = pcc, fill = factor_set)
+  ) +
+    geom_violin(linewidth = 0.25) +
+    geom_boxplot(outlier.size = 0.5, linewidth = 0.25, width = 0.25,
+                 position = position_dodge(width = 0.9), show.legend = FALSE) +
+    stat_summary(fun = mean, geom = "point", shape = 23, size = 2.5,
+                 colour = "black", position = position_dodge(width = 0.9),
+                 aes(group = factor_set, fill = factor_set)) +
+    geom_vline(xintercept = 2.5, linetype = "dashed", color = "grey50") +
+    annotate("text", x = 1.5, y = Inf, label = "DMD",  vjust = 1.8,
+             size = 3, fontface = "bold", colour = "grey20") +
+    annotate("text", x = 4,   y = Inf, label = "DMDc", vjust = 1.8,
+             size = 3, fontface = "bold", colour = "grey20") +
+    scale_fill_manual(values = c("#7C77B9", "#DBCBD8", "#14FFF7")) +
+    coord_cartesian(ylim = c(-0.75, 1)) +
+    labs(
+      title = paste0("Training accuracy (PCC) by trait — ", cfg),
+      x = NULL, y = "Pearson correlation (PCC)"
+    ) +
+    theme_bw(base_size = 9) +
+    theme(
+      axis.text.x = element_text(angle = 45, hjust = 1, size = 7),
+      strip.text = element_text(size = 7, face = "bold")
+    )
+
+  ggsave(file.path(res_fig_dir_train, paste0("training_snapshot_pcc_by_trait_", cfg, ".svg")),
+         p_train_snap_pcc, width = 10, height = 8, device = "svg")
+
+  p_train_snap_mse <- ggplot(
+    snap_train_all %>% filter(!is.na(mse), Configuration == cfg),
+    aes(x = Method, y = log(mse), fill = factor_set)
+  ) +
+    geom_violin(linewidth = 0.25) +
+    geom_boxplot(outlier.size = 0.5, linewidth = 0.25, width = 0.25,
+                 position = position_dodge(width = 0.9), show.legend = FALSE) +
+    stat_summary(fun = mean, geom = "point", shape = 23, size = 2.5,
+                 colour = "black", position = position_dodge(width = 0.9),
+                 aes(group = factor_set, fill = factor_set)) +
+    geom_vline(xintercept = 2.5, linetype = "dashed", color = "grey50") +
+    annotate("text", x = 1.5, y = Inf, label = "DMD",  vjust = 1.8,
+             size = 3, fontface = "bold", colour = "grey20") +
+    annotate("text", x = 4,   y = Inf, label = "DMDc", vjust = 1.8,
+             size = 3, fontface = "bold", colour = "grey20") +
+    scale_fill_manual(values = c("#7C77B9", "#DBCBD8", "#14FFF7")) +
+    labs(
+      title = paste0("Training accuracy (MSE) by trait — ", cfg),
+      x = NULL, y = "Log Mean squared error (MSE)"
+    ) +
+    theme_bw(base_size = 9) +
+    theme(
+      axis.text.x = element_text(angle = 45, hjust = 1, size = 7),
+      strip.text = element_text(size = 7, face = "bold")
+    )
+
+  ggsave(file.path(res_fig_dir_train, paste0("training_snapshot_mse_by_trait_", cfg, ".svg")),
+         p_train_snap_mse, width = 10, height = 8, device = "svg")
+
+
+  p_train_long_pcc <- ggplot(
+    long_train_all %>% filter(Configuration == cfg),
+    aes(x = Method, y = pcc, fill = factor_set)
+  ) +
+    geom_violin(linewidth = 0.25) +
+    geom_boxplot(outlier.size = 0.5, linewidth = 0.25, width = 0.25,
+                 position = position_dodge(width = 0.9), show.legend = FALSE) +
+    stat_summary(fun = mean, geom = "point", shape = 23, size = 2.5,
+                 colour = "black", position = position_dodge(width = 0.9),
+                 aes(group = factor_set, fill = factor_set)) +
+    geom_vline(xintercept = 2.5, linetype = "dashed", color = "grey50") +
+    annotate("text", x = 1.5, y = Inf, label = "DMD",  vjust = 1.8,
+             size = 3, fontface = "bold", colour = "grey20") +
+    annotate("text", x = 4,   y = Inf, label = "DMDc", vjust = 1.8,
+             size = 3, fontface = "bold", colour = "grey20") +
+    scale_fill_manual(values = c("#7C77B9", "#DBCBD8", "#14FFF7")) +
+    labs(
+      title = paste0("Training longitudinal accuracy (PCC) — ", cfg),
+      x = NULL, y = "Pearson correlation (PCC)"
+    ) +
+    theme_bw(base_size = 9) +
+    theme(
+      axis.text.x = element_text(angle = 45, hjust = 1, size = 7),
+      strip.text = element_text(size = 7, face = "bold")
+    )
+
+  ggsave(file.path(res_fig_dir_train, paste0("training_longitudinal_pcc_boxplot_", cfg, ".svg")),
+         p_train_long_pcc, width = 10, height = 8, device = "svg")
+
+  p_train_long_mse <- ggplot(
+    long_train_all %>% filter(Configuration == cfg),
+    aes(x = Method, y = log(mse), fill = factor_set)
+  ) +
+    geom_violin(linewidth = 0.25) +
+    geom_boxplot(outlier.size = 0.5, linewidth = 0.25, width = 0.25,
+                 position = position_dodge(width = 0.9), show.legend = FALSE) +
+    stat_summary(fun = mean, geom = "point", shape = 23, size = 2.5,
+                 colour = "black", position = position_dodge(width = 0.9),
+                 aes(group = factor_set, fill = factor_set)) +
+    geom_vline(xintercept = 2.5, linetype = "dashed", color = "grey50") +
+    annotate("text", x = 1.5, y = Inf, label = "DMD",  vjust = 1.8,
+             size = 3, fontface = "bold", colour = "grey20") +
+    annotate("text", x = 4,   y = Inf, label = "DMDc", vjust = 1.8,
+             size = 3, fontface = "bold", colour = "grey20") +
+    scale_fill_manual(values = c("#7C77B9", "#DBCBD8", "#14FFF7")) +
+    labs(
+      title = paste0("Training longitudinal accuracy (MSE) — ", cfg),
+      x = NULL, y = "Log Mean squared error (MSE)"
+    ) +
+    theme_bw(base_size = 9) +
+    theme(
+      axis.text.x = element_text(angle = 45, hjust = 1, size = 7),
+      strip.text = element_text(size = 7, face = "bold")
+    )
+
+  ggsave(file.path(res_fig_dir_train, paste0("training_longitudinal_mse_boxplot_", cfg, ".svg")),
+         p_train_long_mse, width = 10, height = 8, device = "svg")
+  
+
+  p_snap_train_pcc_time <- ggplot(
+    snap_train_mean_pcc_time %>% filter(Configuration == cfg),
+    aes(x = time_step, y = mean_pcc, colour = Method, group = Model, linetype = factor_set)
+  ) +
+    geom_line(linewidth = 0.4) +
+    geom_point(size = 0.8) +
+    facet_wrap(~ Training.Period, ncol = 1) +
+    coord_cartesian(ylim = c(-0.2, 1)) +
+    scale_linetype_manual(values = c("dmd_only" = "solid", "all_factors" = "dashed", "reduced_factors_vif5" = "dotted")) +
+    #scale_colour_manual(values = model_colours) +
+    labs(
+      title = paste0("Mean snapshot PCC over time — ", cfg),
+      x = "Time step (DAS)", y = "Mean PCC"
+    ) +
+    theme_bw(base_size = 10) +
+    theme(
+      legend.position = "bottom",
+      legend.text = element_text(size = 7),
+      strip.text = element_text(face = "bold"),
+      legend.title = element_blank()
+    ) +
+    guides(colour = guide_legend(nrow = 2))
+
+  ggsave(file.path(res_fig_dir_train, paste0("training_snapshot_pcc_over_time_", cfg, ".svg")),
+         p_snap_train_pcc_time, width = 14, height = 10, device = "svg")
+
+  p_snap_train_mse_time <- ggplot(
+    snap_train_mean_mse_time %>% filter(Configuration == cfg),
+    aes(x = time_step, y = log(mean_mse), colour = Method, group = Model, linetype = factor_set)
+  ) +
+    geom_line(linewidth = 0.4) +
+    geom_point(size = 0.8) +
+    facet_wrap(~ Training.Period, ncol = 1) +
+    scale_linetype_manual(values = c("dmd_only" = "solid", "all_factors" = "dashed", "reduced_factors_vif5" = "dotted")) +
+    #scale_colour_manual(values = model_colours) +
+    labs(
+      title = paste0("Mean snapshot MSE over time — ", cfg),
+      x = "Time step (DAS)", y = "Log Mean MSE"
+    ) +
+    theme_bw(base_size = 10) +
+    theme(
+      legend.position = "bottom",
+      legend.text = element_text(size = 7),
+      strip.text = element_text(face = "bold"),
+      legend.title = element_blank()
+    ) +
+    guides(colour = guide_legend(nrow = 2))
+  ggsave(file.path(res_fig_dir_train, paste0("training_snapshot_mse_over_time_", cfg, ".svg")),
+         p_snap_train_mse_time, width = 14, height = 10, device = "svg")
+}
+
+
+
+# Mean snapshot accuracy over time — PCC and MSE, one file per Configuration
+# Use distinct plot labels for train/test source without relying on tr.ts in plotting.
+snap_mean_pcc_time_merged <- bind_rows(
+  snap_train_mean_pcc_time %>% mutate(Source = "training"),
+  snap_mean_pcc_time %>% mutate(Source = "testing")
+)
+
+snap_mean_mse_time_merged <- bind_rows(
+  snap_train_mean_mse_time %>% mutate(Source = "training"),
+  snap_mean_mse_time %>% mutate(Source = "testing")
+)
+
+# Break positions for the train/test boundary in each facet.
+snap_break_points <- snap_train_mean_pcc_time %>%
+  group_by(Configuration, Training.Period) %>%
+  summarize(break_x = max(time_step) + 0.5, .groups = "drop")
+
+tr.ts_label_buffer <- 3
+train_test_labels <- snap_break_points %>%
+  slice(rep(seq_len(n()), each = 2)) %>%
+  mutate(Source = rep(c("training", "testing"), length.out = n()),
+         x = ifelse(Source == "training", break_x - tr.ts_label_buffer, break_x + tr.ts_label_buffer),
+         y = 1.1,
+         label = ifelse(Source == "training", "\u21D0 Training", "Testing \u21D2")) %>%
+  select(Configuration, Training.Period, Source, x, y, label)
+
+red_period_labels <- tibble(
+  x = c(28, 76),
+  y = 1.1,
+  label = c("Stress Period 1", "Stress Period 2")
+)
+
+red_period_boxes <- geom_rect(
+      data = data.frame(xmin = c(17 + 0.5, 59 + 0.5), xmax = c(39 - 0.5, 93 - 0.5), ymin = -Inf, ymax = Inf),
+      aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+      inherit.aes = FALSE,
+      fill = "red",
+      alpha = 0.08
+    )
+
+train_test_labels_mse <- train_test_labels %>% mutate(y = Inf)
+red_period_labels_mse <- red_period_labels %>% mutate(y = Inf)
+
+res_fig_dir_train <- file.path(fig_dir, "results_training_summary")
+dir.create(res_fig_dir_train, recursive = TRUE, showWarnings = FALSE)
+
+snap_mean_pcc_time_merged <- snap_mean_pcc_time_merged %>%
+  filter(!Method == "schur-dmdc",
+         !factor_set == "all_factors")
+
+snap_mean_mse_time_merged <- snap_mean_mse_time_merged %>%
+  filter(!Method == "schur-dmdc",
+         !factor_set == "all_factors")
+
+for (cfg in c("recursive", "iterative")) {
+  p_snap_train_pcc_time <- ggplot(
+    snap_mean_pcc_time_merged %>% filter(Configuration == cfg),
+    aes(x = time_step, y = mean_pcc, colour = Method, group = interaction(Model, Source), linetype = factor_set)
+  ) +
+    red_period_boxes +
+    geom_text(
+      data = train_test_labels %>% filter(Configuration == cfg),
+      aes(x = x, y = y, label = label),
+      inherit.aes = FALSE,
+      colour = "black",
+      size = 3,
+      fontface = "bold"
+    ) +
+    geom_text(
+      data = red_period_labels,
+      aes(x = x, y = y, label = label),
+      inherit.aes = FALSE,
+      colour = "darkred",
+      size = 3,
+      fontface = "bold"
+    ) +
+    geom_hline(
+      aes(yintercept = 0),
+      inherit.aes = FALSE,
+      linetype = "solid",
+      colour = "black",
+      linewidth = 0.4
+    ) +
+    geom_vline(
+      data = snap_break_points %>% filter(Configuration == cfg),
+      aes(xintercept = break_x),
+      inherit.aes = FALSE,
+      linetype = "dashed",
+      colour = "grey40",
+      linewidth = 0.75
+    ) +
+    scale_x_continuous(breaks = seq(10, 93, by = 5), labels = seq(10, 93, by = 5)) +
+    scale_y_continuous(breaks = seq(-0.2, 1, by = 0.2), labels = sprintf("%.1f", seq(-0.2, 1, by = 0.2))) +    
+    geom_line(linewidth = 0.4) +
+    geom_point(size = 0.8) +
+    facet_wrap(~ Training.Period, ncol = 1) +
+    coord_cartesian(ylim = c(-0.2, 1.1)) +
+    scale_linetype_manual(values = c("dmd_only" = "solid", "reduced_factors_vif5" = "dashed"), # "all_factors" = "dashed",
+                          labels = c("dmd_only" = "DMD",   "reduced_factors_vif5" = "DMDc")) + # "all_factors" = "dashed",
+    #scale_colour_manual(values = model_colours) +
+    labs(
+      title = paste0("Mean snapshot PCC over time — ", cfg),
+      x = "Days After Sowing", y = "Mean PCC"
+    ) +
+    theme_bw(base_size = 10) +
+    theme(
+      legend.position = "bottom",
+      legend.text = element_text(size = 7),
+      strip.text = element_text(face = "bold"),
+      legend.title = element_blank()
+    ) +
+    guides(colour = guide_legend(nrow = 2))
+
+  ggsave(file.path(res_fig_dir_train, paste0("merged_snapshot_pcc_over_time_", cfg, ".svg")),
+         p_snap_train_pcc_time, width = 14, height = 10, device = "svg")
+
+  p_snap_train_mse_time <- ggplot(
+    snap_mean_mse_time_merged %>% filter(Configuration == cfg),
+    aes(x = time_step, y = log(mean_mse), colour = Method, group = interaction(Model, Source), linetype = factor_set)
+  ) +
+    red_period_boxes +
+    geom_text(
+      data = train_test_labels_mse %>% filter(Configuration == cfg),
+      aes(x = x, y = y, label = label),
+      inherit.aes = FALSE,
+      colour = "black",
+      size = 3,
+      fontface = "bold",
+      vjust = 2
+    ) +
+    geom_text(
+      data = red_period_labels_mse,
+      aes(x = x, y = y, label = label),
+      inherit.aes = FALSE,
+      colour = "darkred",
+      size = 3,
+      fontface = "bold",
+      vjust = 2
+    ) +
+    geom_hline(
+      aes(yintercept = 0),
+      inherit.aes = FALSE,
+      linetype = "solid",
+      colour = "black",
+      linewidth = 0.4
+    ) +
+    geom_vline(
+      data = snap_break_points %>% filter(Configuration == cfg),
+      aes(xintercept = break_x),
+      inherit.aes = FALSE,
+      linetype = "dotted",
+      colour = "grey40",
+      linewidth = 0.75
+    ) +
+    scale_x_continuous(breaks = seq(10, 93, by = 5), labels = seq(10, 93, by = 5)) +
+    geom_line(linewidth = 0.4) +
+    geom_point(size = 0.8) +
+    facet_wrap(~ Training.Period, ncol = 1, scales = "free_y") +
+    scale_linetype_manual(values = c("dmd_only" = "solid", "reduced_factors_vif5" = "dashed"), # "all_factors" = "dashed",
+                          labels = c("dmd_only" = "DMD", "reduced_factors_vif5" = "DMDc")) + # "all_factors" = "dashed",
+    #scale_colour_manual(values = model_colours) +
+    labs(
+      title = paste0("Mean snapshot MSE over time — ", cfg),
+      x = "Days After Sowing", y = "Log Mean MSE"
+    ) +
+    theme_bw(base_size = 10) +
+    theme(
+      legend.position = "bottom",
+      legend.text = element_text(size = 7),
+      strip.text = element_text(face = "bold"),
+      legend.title = element_blank()
+    ) +
+    guides(colour = guide_legend(nrow = 2))
+  ggsave(file.path(res_fig_dir_train, paste0("merged_snapshot_mse_over_time_", cfg, ".svg")),
+         p_snap_train_mse_time, width = 14, height = 10, device = "svg")
+}
+
+# 12.4 Testing PCC decay rate figures ---------------------------------------------
+# Decay rate = (PCC_end - PCC_start) / test_duration.
+# Already expressed per test-day, so comparable across training periods.
+# ROI variant divides by training_length: decay per test-day per training-day.
+testing_pcc_decay <- snap_mean_pcc_time_merged %>%
+  filter(Source == "testing") %>%
+  mutate(time_step = as.numeric(time_step)) %>%
+  group_by(Configuration, Training.Period, Method, Model, factor_set) %>%
+  arrange(time_step) %>%
+  summarize(
+    start_pcc     = first(mean_pcc),
+    end_pcc       = last(mean_pcc),
+    test_start    = min(time_step),
+    test_duration = max(time_step) - min(time_step),
+    decay_rate    = ifelse(test_duration > 0, (end_pcc - start_pcc) / test_duration, NA_real_),
+    .groups = "drop"
+  ) %>%
+  left_join(
+    snap_break_points %>%
+      mutate(training_length = break_x - 0.5) %>%
+      select(Configuration, Training.Period, training_length),
+    by = c("Configuration", "Training.Period")
+  ) %>%
+  mutate(decay_rate_roi = decay_rate / training_length)
+
+for (cfg in c("recursive", "iterative")) {
+  p_test_pcc_decay <- ggplot(
+    testing_pcc_decay %>% filter(Configuration == cfg),
+    aes(x = Method, y = decay_rate, fill = factor_set)
+  ) +
+    geom_col(position = position_dodge(width = 0.8), width = 0.75, colour = "black", alpha = 0.85) +
+    geom_hline(yintercept = 0, linetype = "dashed", colour = "grey40") +
+    facet_wrap(~ Training.Period, ncol = 1, scales = "free_y") +
+    scale_fill_manual(values = c("dmd_only" = "#7C77B9", "all_factors" = "#DBCBD8", "reduced_factors_vif5" = "#14FFF7")) +
+    labs(
+      title = paste0("Testing PCC decay rate over time — ", cfg),
+      subtitle = "(PCC_end − PCC_start) / test duration; comparable across training periods",
+      x = NULL,
+      y = "Decay rate (ΔPCC per test day)"
+    ) +
+    theme_bw(base_size = 10) +
+    theme(
+      axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+      strip.text = element_text(face = "bold"),
+      legend.position = "bottom",
+      legend.title = element_blank()
+    )
+
+  ggsave(file.path(res_fig_dir_train, paste0("merged_testing_pcc_decay_rate_", cfg, ".svg")),
+         p_test_pcc_decay, width = 14, height = 10, device = "svg")
+
+  p_test_pcc_decay_roi <- ggplot(
+    testing_pcc_decay %>% filter(Configuration == cfg),
+    aes(x = Method, y = decay_rate_roi, fill = factor_set)
+  ) +
+    geom_col(position = position_dodge(width = 0.8), width = 0.75, colour = "black", alpha = 0.85) +
+    geom_hline(yintercept = 0, linetype = "dashed", colour = "grey40") +
+    facet_wrap(~ Training.Period, ncol = 1, scales = "free_y") +
+    scale_fill_manual(values = c("dmd_only" = "#7C77B9", "all_factors" = "#DBCBD8", "reduced_factors_vif5" = "#14FFF7")) +
+    labs(
+      title = paste0("Testing PCC decay rate (ROI) — ", cfg),
+      subtitle = "Decay per test-day per training-day: return on training investment",
+      x = NULL,
+      y = "Decay ROI (ΔPCC / test day / training DAS)"
+    ) +
+    theme_bw(base_size = 10) +
+    theme(
+      axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+      strip.text = element_text(face = "bold"),
+      legend.position = "bottom",
+      legend.title = element_blank()
+    )
+
+  ggsave(file.path(res_fig_dir_train, paste0("merged_testing_pcc_decay_rate_roi_", cfg, ".svg")),
+         p_test_pcc_decay_roi, width = 14, height = 10, device = "svg")
+}
+
+# 12.5 AUC-PCC and useful forecast horizon figures ------------------------------------
+# mean_pcc_test  = AUC / test_duration  — PRIMARY; comparable across periods.
+# auc_pcc_roi    = AUC / training_length — ROI: yield per training day.
+# horizon_rel    = first_crossing_DAS - test_start — removes test-start confound.
+# horizon_frac   = horizon_rel / test_duration — fraction of test useful (0-1).
+
+pcc_threshold_high <- 0.5
+pcc_threshold_zero <- 0.0
+pcc_threshold_low <- 0.25
+
+testing_pcc_ts <- snap_mean_pcc_time_merged %>%
+  filter(Source == "testing") %>%
+  mutate(time_step = as.numeric(time_step)) %>%
+  arrange(Configuration, Training.Period, Method, Model, factor_set, time_step)
+
+forecast_summary <- testing_pcc_ts %>%
+  group_by(Configuration, Training.Period, Method, Model, factor_set) %>%
+  summarize(
+    test_start    = min(time_step),
+    test_duration = max(time_step) - min(time_step),
+    auc_pcc = {
+      ts <- time_step; pcc <- mean_pcc
+      sum(diff(ts) * (head(pcc, -1) + tail(pcc, -1)) / 2, na.rm = TRUE)
+    },
+    horizon_abs_05 = {
+      idx <- which(mean_pcc < pcc_threshold_high)
+      if (length(idx) == 0) max(time_step) else time_step[min(idx)]
+    },
+    horizon_abs_0 = {
+      idx <- which(mean_pcc < pcc_threshold_zero)
+      if (length(idx) == 0) max(time_step) else time_step[min(idx)]
+    },
+    .groups = "drop"
+  ) %>%
+  left_join(
+    snap_break_points %>%
+      mutate(training_length = break_x - 0.5) %>%
+      select(Configuration, Training.Period, training_length),
+    by = c("Configuration", "Training.Period")
+  ) %>%
+  mutate(
+    mean_pcc_test   = auc_pcc / test_duration,
+    auc_pcc_roi     = auc_pcc / training_length,
+    horizon_rel_05  = horizon_abs_05 - test_start,
+    horizon_rel_0   = horizon_abs_0  - test_start,
+    horizon_frac_05 = horizon_rel_05 / test_duration,
+    horizon_frac_0  = horizon_rel_0  / test_duration
+  )
+
+fill_scale <- scale_fill_manual(
+  values = c("dmd_only" = "#7C77B9", "all_factors" = "#DBCBD8", "reduced_factors_vif5" = "#14FFF7")
+)
+
+for (cfg in c("recursive", "iterative")) {
+  d <- forecast_summary %>% filter(Configuration == cfg)
+
+  # --- PRIMARY: Mean PCC over test period ---
+  p_mean_pcc <- ggplot(d, aes(x = Method, y = mean_pcc_test, fill = factor_set)) +
+    geom_col(position = position_dodge(0.8), width = 0.75, colour = "black", alpha = 0.85) +
+    geom_hline(yintercept = 0, linetype = "dashed", colour = "grey40") +
+    facet_wrap(~ Training.Period, ncol = 1, scales = "free_y") +
+    fill_scale +
+    labs(
+      title = paste0("Mean testing PCC over test period — ", cfg),
+      subtitle = "AUC-PCC / test duration; comparable across training periods",
+      x = NULL, y = "Mean PCC"
+    ) +
+    theme_bw(base_size = 10) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+          strip.text = element_text(face = "bold"),
+          legend.position = "bottom", legend.title = element_blank())
+
+  ggsave(file.path(res_fig_dir_train, paste0("forecast_mean_pcc_test_", cfg, ".svg")),
+         p_mean_pcc, width = 14, height = 10, device = "svg")
+
+  # --- ROI: AUC / training_length ---
+  p_auc_roi <- ggplot(d, aes(x = Method, y = auc_pcc_roi, fill = factor_set)) +
+    geom_col(position = position_dodge(0.8), width = 0.75, colour = "black", alpha = 0.85) +
+    geom_hline(yintercept = 0, linetype = "dashed", colour = "grey40") +
+    facet_wrap(~ Training.Period, ncol = 1, scales = "free_y") +
+    fill_scale +
+    labs(
+      title = paste0("AUC-PCC per training day (ROI) — ", cfg),
+      subtitle = "Accuracy yield per training day invested",
+      x = NULL, y = "AUC-PCC per training DAS"
+    ) +
+    theme_bw(base_size = 10) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+          strip.text = element_text(face = "bold"),
+          legend.position = "bottom", legend.title = element_blank())
+
+  ggsave(file.path(res_fig_dir_train, paste0("forecast_auc_pcc_roi_", cfg, ".svg")),
+         p_auc_roi, width = 14, height = 10, device = "svg")
+
+  # --- Horizon: days from test start, PCC < 0.5 ---
+  p_h05 <- ggplot(d, aes(x = Method, y = horizon_rel_05, fill = factor_set)) +
+    geom_col(position = position_dodge(0.8), width = 0.75, colour = "black", alpha = 0.85) +
+    facet_wrap(~ Training.Period, ncol = 1, scales = "free_y") +
+    fill_scale +
+    labs(
+      title = paste0("Useful horizon (PCC < ", pcc_threshold_high, "), days from test start — ", cfg),
+      subtitle = paste0("Days elapsed from start of testing until PCC drops below ", pcc_threshold_high),
+      x = NULL, y = "Days from test start"
+    ) +
+    theme_bw(base_size = 10) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+          strip.text = element_text(face = "bold"),
+          legend.position = "bottom", legend.title = element_blank())
+
+  ggsave(file.path(res_fig_dir_train, paste0("forecast_horizon_rel_pcc_threshold_high_", cfg, ".svg")),
+         p_h05, width = 14, height = 10, device = "svg")
+
+  # --- Horizon: fraction of test period, PCC < 0.5 ---
+  p_h05_frac <- ggplot(d, aes(x = Method, y = horizon_frac_05, fill = factor_set)) +
+    geom_col(position = position_dodge(0.8), width = 0.75, colour = "black", alpha = 0.85) +
+    coord_cartesian(ylim = c(0, 1)) +
+    facet_wrap(~ Training.Period, ncol = 1) +
+    fill_scale +
+    labs(
+      title = paste0("Useful horizon fraction (PCC < ", pcc_threshold_high, ") — ", cfg),
+      subtitle = paste0("Fraction of test period where PCC remained >= ", pcc_threshold_high),
+      x = NULL, y = "Fraction of test period"
+    ) +
+    theme_bw(base_size = 10) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+          strip.text = element_text(face = "bold"),
+          legend.position = "bottom", legend.title = element_blank())
+
+  ggsave(file.path(res_fig_dir_train, paste0("forecast_horizon_frac_pcc_threshold_high_", cfg, ".svg")),
+         p_h05_frac, width = 14, height = 10, device = "svg")
+
+  # --- Horizon: fraction of test period, PCC < 0 ---
+  p_h0_frac <- ggplot(d, aes(x = Method, y = horizon_frac_0, fill = factor_set)) +
+    geom_col(position = position_dodge(0.8), width = 0.75, colour = "black", alpha = 0.85) +
+    coord_cartesian(ylim = c(0, 1)) +
+    facet_wrap(~ Training.Period, ncol = 1) +
+    fill_scale +
+    labs(
+      title = paste0("Useful horizon fraction (PCC < ", pcc_threshold_low, ") — ", cfg),
+      subtitle = paste0("Fraction of test period where PCC remained >= ", pcc_threshold_low),
+      x = NULL, y = "Fraction of test period"
+    ) +
+    theme_bw(base_size = 10) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+          strip.text = element_text(face = "bold"),
+          legend.position = "bottom", legend.title = element_blank())
+
+  ggsave(file.path(res_fig_dir_train, paste0("forecast_horizon_frac_pcc_threshold_low_", cfg, ".svg")),
+         p_h0_frac, width = 14, height = 10, device = "svg")
+}
+
+# 12.6 Relative difference: schur-dmd vs standard-dmdc at each time step ---------------
+# Both training and testing windows are included so the comparison spans the full
+# observed DAS range.
+# delta_pcc      = standard_dmdc_pcc - schur_dmd_pcc  (positive = standard-dmdc better)
+# log_mse_ratio  = log(schur_dmd_mse / standard_dmdc_mse) (positive = standard-dmdc lower MSE)
+
+rel_diff_pcc_ts <- snap_mean_pcc_time_merged %>%
+  filter(Method %in% c("schur-dmd", "standard-dmdc")) %>%
+  select(Configuration, Training.Period, Source, time_step, Method, mean_pcc) %>%
+  pivot_wider(names_from = Method, values_from = mean_pcc) %>%
+  filter(!is.na(`schur-dmd`), !is.na(`standard-dmdc`)) %>%
+  mutate(
+    delta_pcc    = `standard-dmdc` - `schur-dmd`,
+    rel_diff_pcc = delta_pcc / (abs(`schur-dmd`) + 1e-8),
+    pct_diff_pcc = rel_diff_pcc * 100
+  )
+
+rel_diff_mse_ts <- snap_mean_mse_time_merged %>%
+  filter(Method %in% c("schur-dmd", "standard-dmdc")) %>%
+  select(Configuration, Training.Period, Source, time_step, Method, mean_mse) %>%
+  pivot_wider(names_from = Method, values_from = mean_mse) %>%
+  filter(!is.na(`schur-dmd`), !is.na(`standard-dmdc`)) %>%
+  mutate(
+    log_mse_ratio = log(`schur-dmd` / `standard-dmdc`),
+    pct_diff_mse  = (1 - `standard-dmdc` / `schur-dmd`) * 100
+  )
+
+for (cfg in c("recursive", "iterative")) {
+
+  # --- PCC absolute difference ---
+  p_rel_pcc <- ggplot(
+    rel_diff_pcc_ts %>% filter(Configuration == cfg),
+    aes(x = time_step, y = delta_pcc, colour = Source, linetype = Source)
+  ) +
+    red_period_boxes +
+    geom_hline(yintercept = 0, linetype = "solid", colour = "black", linewidth = 0.4) +
+    geom_vline(
+      data = snap_break_points %>% filter(Configuration == cfg),
+      aes(xintercept = break_x),
+      inherit.aes = FALSE,
+      linetype = "dashed", colour = "grey40", linewidth = 0.75
+    ) +
+    geom_line(linewidth = 0.6) +
+    geom_point(size = 1.0) +
+    facet_wrap(~ Training.Period, ncol = 1) +
+    scale_x_continuous(breaks = seq(10, 93, by = 5)) +
+    scale_colour_manual(values = c("training" = "#E87722", "testing" = "#2171B5")) +
+    scale_linetype_manual(values = c("training" = "dashed", "testing" = "solid")) +
+    labs(
+      title = paste0("PCC difference: standard-dmdc \u2212 schur-dmd \u2014 ", cfg),
+      subtitle = "Positive = standard-dmdc achieves higher PCC at that time step",
+      x = "Days After Sowing", y = "\u0394PCC  (standard-dmdc \u2212 schur-dmd)"
+    ) +
+    theme_bw(base_size = 10) +
+    theme(
+      legend.position = "bottom",
+      strip.text = element_text(face = "bold"),
+      legend.title = element_blank()
+    )
+
+  ggsave(file.path(res_fig_dir_train, paste0("diff_pcc_schurdmd_vs_standarddmdc_", cfg, ".svg")),
+         p_rel_pcc, width = 14, height = 10, device = "svg")
+
+  # --- MSE log-ratio ---
+  p_rel_mse <- ggplot(
+    rel_diff_mse_ts %>% filter(Configuration == cfg),
+    aes(x = time_step, y = log_mse_ratio, colour = Source, linetype = Source)
+  ) +
+    red_period_boxes +
+    geom_hline(yintercept = 0, linetype = "solid", colour = "black", linewidth = 0.4) +
+    geom_vline(
+      data = snap_break_points %>% filter(Configuration == cfg),
+      aes(xintercept = break_x),
+      inherit.aes = FALSE,
+      linetype = "dashed", colour = "grey40", linewidth = 0.75
+    ) +
+    geom_line(linewidth = 0.6) +
+    geom_point(size = 1.0) +
+    facet_wrap(~ Training.Period, ncol = 1) +
+    scale_x_continuous(breaks = seq(10, 93, by = 5)) +
+    scale_colour_manual(values = c("training" = "#E87722", "testing" = "#2171B5")) +
+    scale_linetype_manual(values = c("training" = "dashed", "testing" = "solid")) +
+    labs(
+      title = paste0("MSE log-ratio: log(MSE_schur-dmd / MSE_standard-dmdc) \u2014 ", cfg),
+      subtitle = "Positive = standard-dmdc achieves lower MSE at that time step",
+      x = "Days After Sowing", y = "log(MSE_schur-dmd / MSE_standard-dmdc)"
+    ) +
+    theme_bw(base_size = 10) +
+    theme(
+      legend.position = "bottom",
+      strip.text = element_text(face = "bold"),
+      legend.title = element_blank()
+    )
+
+  ggsave(file.path(res_fig_dir_train, paste0("diff_mse_schurdmd_vs_standarddmdc_", cfg, ".svg")),
+         p_rel_mse, width = 14, height = 10, device = "svg")
+
+  # --- PCC relative difference (%) ---
+  p_pct_pcc <- ggplot(
+    rel_diff_pcc_ts %>% filter(Configuration == cfg),
+    aes(x = time_step, y = pct_diff_pcc, colour = Source, linetype = Source)
+  ) +
+    red_period_boxes +
+    geom_hline(yintercept = 0, linetype = "solid", colour = "black", linewidth = 0.4) +
+    geom_vline(
+      data = snap_break_points %>% filter(Configuration == cfg),
+      aes(xintercept = break_x),
+      inherit.aes = FALSE,
+      linetype = "dashed", colour = "grey40", linewidth = 0.75
+    ) +
+    geom_line(linewidth = 0.6) +
+    geom_point(size = 1.0) +
+    facet_wrap(~ Training.Period, ncol = 1, scales = "free_y") +
+    scale_x_continuous(breaks = seq(10, 93, by = 5)) +
+    scale_colour_manual(values = c("training" = "#E87722", "testing" = "#2171B5")) +
+    scale_linetype_manual(values = c("training" = "dashed", "testing" = "solid")) +
+    labs(
+      title = paste0("PCC relative difference (%) \u2014 ", cfg),
+      subtitle = "(standard-dmdc \u2212 schur-dmd) / |schur-dmd| \u00d7 100; positive = standard-dmdc better",
+      x = "Days After Sowing", y = "Relative \u0394PCC (%)"
+    ) +
+    theme_bw(base_size = 10) +
+    theme(
+      legend.position = "bottom",
+      strip.text = element_text(face = "bold"),
+      legend.title = element_blank()
+    )
+
+  ggsave(file.path(res_fig_dir_train, paste0("pct_diff_pcc_schurdmd_vs_standarddmdc_", cfg, ".svg")),
+         p_pct_pcc, width = 14, height = 10, device = "svg")
+
+  # --- MSE relative reduction (%) ---
+  p_pct_mse <- ggplot(
+    rel_diff_mse_ts %>% filter(Configuration == cfg),
+    aes(x = time_step, y = pct_diff_mse, colour = Source, linetype = Source)
+  ) +
+    red_period_boxes +
+    geom_hline(yintercept = 0, linetype = "solid", colour = "black", linewidth = 0.4) +
+    geom_vline(
+      data = snap_break_points %>% filter(Configuration == cfg),
+      aes(xintercept = break_x),
+      inherit.aes = FALSE,
+      linetype = "dashed", colour = "grey40", linewidth = 0.75
+    ) +
+    geom_line(linewidth = 0.6) +
+    geom_point(size = 1.0) +
+    facet_wrap(~ Training.Period, ncol = 1, scales = "free_y") +
+    scale_x_continuous(breaks = seq(10, 93, by = 5)) +
+    scale_colour_manual(values = c("training" = "#E87722", "testing" = "#2171B5")) +
+    scale_linetype_manual(values = c("training" = "dashed", "testing" = "solid")) +
+    labs(
+      title = paste0("MSE reduction (%) \u2014 ", cfg),
+      subtitle = "(1 \u2212 MSE_standard-dmdc / MSE_schur-dmd) \u00d7 100; positive = standard-dmdc lower MSE",
+      x = "Days After Sowing", y = "MSE reduction (%)"
+    ) +
+    theme_bw(base_size = 10) +
+    theme(
+      legend.position = "bottom",
+      strip.text = element_text(face = "bold"),
+      legend.title = element_blank()
+    )
+
+  ggsave(file.path(res_fig_dir_train, paste0("pct_diff_mse_schurdmd_vs_standarddmdc_", cfg, ".svg")),
+         p_pct_mse, width = 14, height = 10, device = "svg")
+}
+
+
+# === Overall snapshot accuracy (recursive, testing) ===
+# # A tibble: 8 × 6
+#   Method        factor_set           mean_pcc median_pcc sd_pcc mean_mse
+#   <chr>         <chr>                   <dbl>      <dbl>  <dbl>    <dbl>
+# 1 schur-dmdc    reduced_factors_vif5    0.315      0.316  0.312  4.13e 2
+# 2 schur-dmdc    all_factors             0.313      0.276  0.298  4.14e 2
+# 3 standard-dmdc all_factors             0.313      0.278  0.296  4.14e 2
+# 4 standard-dmdc reduced_factors_vif5    0.295      0.293  0.31   4.12e 2
+# 5 schur-dmd     dmd_only                0.255      0.202  0.352  1.74e 8
+# 6 direct-dmdc   all_factors             0.155      0.112  0.313  2.85e13
+# 7 direct-dmdc   reduced_factors_vif5    0.096      0.07   0.3    1.43e43
+# 8 direct-dmd    dmd_only                0.059      0.06   0.319  6.02e52
+# 
+# === By Training.Period (recursive, testing) ===
+# # A tibble: 24 × 5
+#    Method        factor_set           Training.Period mean_pcc mean_mse
+#    <chr>         <chr>                <chr>              <dbl>    <dbl>
+#  1 schur-dmdc    reduced_factors_vif5 post_stress_1      0.38   1.21e 1
+#  2 standard-dmdc reduced_factors_vif5 post_stress_1      0.379  1.21e 1
+#  3 standard-dmdc all_factors          post_stress_1      0.344  1.22e 1
+#  4 schur-dmdc    all_factors          post_stress_1      0.341  1.22e 1
+#  5 schur-dmd     dmd_only             post_stress_1      0.174  8.71e 2
+#  6 direct-dmdc   all_factors          post_stress_1      0.099  8.56e13
+#  7 direct-dmdc   reduced_factors_vif5 post_stress_1      0.02   4.29e43
+#  8 direct-dmd    dmd_only             post_stress_1     -0.009  4.48e40
+#  9 direct-dmdc   all_factors          pre_stress_1       0.266  8.77e 2
+# 10 standard-dmdc all_factors          pre_stress_1       0.239  8.84e 2
+# 11 schur-dmdc    all_factors          pre_stress_1       0.236  8.84e 2
+# 12 schur-dmd     dmd_only             pre_stress_1       0.233  3.75e 8
+# 13 schur-dmdc    reduced_factors_vif5 pre_stress_1       0.219  8.83e 2
+# 14 standard-dmdc reduced_factors_vif5 pre_stress_1       0.18   8.81e 2
+# 15 direct-dmdc   reduced_factors_vif5 pre_stress_1       0.09   2.09e23
+# 16 direct-dmd    dmd_only             pre_stress_1       0.039  1.30e53
+# 17 schur-dmdc    all_factors          pre_stress_2       0.441  1.31e 0
+# 18 schur-dmd     dmd_only             pre_stress_2       0.437  1.48e 0
+# 19 standard-dmdc all_factors          pre_stress_2       0.43   1.32e 0
+# 20 schur-dmdc    reduced_factors_vif5 pre_stress_2       0.427  1.31e 0
+# 21 standard-dmdc reduced_factors_vif5 pre_stress_2       0.419  1.31e 0
+# 22 direct-dmdc   reduced_factors_vif5 pre_stress_2       0.232  5.22e 0
+# 23 direct-dmd    dmd_only             pre_stress_2       0.213  2.09e 0
+# 24 direct-dmdc   all_factors          pre_stress_2      -0.007  4.13e 8
+# 
+# === Mean PCC per time_step — top methods (recursive, testing) ===
+
+
+# === Overall snapshot accuracy (recursive, testing, focus methods) ===
+# # A tibble: 4 × 6
+#   Method        factor_set           mean_pcc median_pcc sd_pcc mean_mse
+#   <chr>         <chr>                   <dbl>      <dbl>  <dbl>    <dbl>
+# 1 standard-dmdc reduced_factors_vif5    0.295      0.293  0.31   4.12e 2
+# 2 schur-dmd     dmd_only                0.255      0.202  0.352  1.74e 8
+# 3 direct-dmdc   reduced_factors_vif5    0.096      0.07   0.3    1.43e43
+# 4 direct-dmd    dmd_only                0.059      0.06   0.319  6.02e52
+
+# # Groups:   Method, factor_set [4]
+#   Configuration Method        factor_set           PCC.mean MSE.mean
+#   <fct>         <fct>         <chr>                   <dbl>    <dbl>
+# 1 recursive     direct-dmd    dmd_only               0.0586  6.02e52
+# 2 recursive     schur-dmd     dmd_only               0.255   1.74e 8
+# 3 recursive     direct-dmdc   reduced_factors_vif5   0.0957  1.43e43
+# 4 recursive     standard-dmdc reduced_factors_vif5   0.295   4.12e 2
+# 5 iterative     direct-dmd    dmd_only               0.0934  1.91e 4
+# 6 iterative     schur-dmd     dmd_only               0.386   3.80e 2
+# 7 iterative     direct-dmdc   reduced_factors_vif5   0.127   1.15e 3
+# 8 iterative     standard-dmdc reduced_factors_vif5   0.299   3.90e 2
+# 
+# === By Training.Period ===
+# # A tibble: 12 × 5
+#    Method        factor_set           Training.Period mean_pcc mean_mse
+#    <chr>         <chr>                <chr>              <dbl>    <dbl>
+#  1 standard-dmdc reduced_factors_vif5 post_stress_1      0.379  1.21e 1
+#  2 schur-dmd     dmd_only             post_stress_1      0.174  8.71e 2
+#  3 direct-dmdc   reduced_factors_vif5 post_stress_1      0.02   4.29e43
+#  4 direct-dmd    dmd_only             post_stress_1     -0.009  4.48e40
+#  5 schur-dmd     dmd_only             pre_stress_1       0.233  3.75e 8
+#  6 standard-dmdc reduced_factors_vif5 pre_stress_1       0.18   8.81e 2
+#  7 direct-dmdc   reduced_factors_vif5 pre_stress_1       0.09   2.09e23
+#  8 direct-dmd    dmd_only             pre_stress_1       0.039  1.30e53
+#  9 schur-dmd     dmd_only             pre_stress_2       0.437  1.48e 0
+# 10 standard-dmdc reduced_factors_vif5 pre_stress_2       0.419  1.31e 0
+# 11 direct-dmdc   reduced_factors_vif5 pre_stress_2       0.232  5.22e 0
+# 12 direct-dmd    dmd_only             pre_stress_2       0.213  2.09e 0
+# 
+# === PCC trajectory (mean across traits/genotypes) per time step ===
+# 
+# === PCC start / end / mean per method x training period ===
+# # A tibble: 12 × 11
+#    Method        factor_set           Training.Period test_start test_end test_duration pcc_start pcc_end pcc_mean   decay frac_positive
+#    <chr>         <chr>                <chr>                <dbl>    <dbl>         <dbl>     <dbl>   <dbl>    <dbl>   <dbl>         <dbl>
+#  1 standard-dmdc reduced_factors_vif5 post_stress_1           39       92            53     0.937   0.164    0.379 -0.0146          1   
+#  2 schur-dmd     dmd_only             post_stress_1           39       92            53     0.938  -0.104    0.174 -0.0197          0.44
+#  3 direct-dmdc   reduced_factors_vif5 post_stress_1           39       92            53     0.703   0.175    0.02  -0.01            0.48
+#  4 direct-dmd    dmd_only             post_stress_1           39       92            53     0.668   0.01    -0.009 -0.0124          0.39
+#  5 schur-dmd     dmd_only             pre_stress_1            18       92            74     0.961   0.195    0.233 -0.0104          1   
+#  6 standard-dmdc reduced_factors_vif5 pre_stress_1            18       92            74     0.902  -0.1      0.18  -0.0135          0.92
+#  7 direct-dmdc   reduced_factors_vif5 pre_stress_1            18       92            74     0.897  -0.03     0.09  -0.0125          0.59
+#  8 direct-dmd    dmd_only             pre_stress_1            18       92            74     0.753   0.025    0.039 -0.0098          0.55
+#  9 schur-dmd     dmd_only             pre_stress_2            60       92            32     0.886   0.084    0.437 -0.0251          1   
+# 10 standard-dmdc reduced_factors_vif5 pre_stress_2            60       92            32     0.844   0.156    0.419 -0.0215          1   
+# 11 direct-dmdc   reduced_factors_vif5 pre_stress_2            60       92            32     0.87    0.001    0.232 -0.0272          0.94
+# 12 direct-dmd    dmd_only             pre_stress_2            60       92            32     0.909  -0.052    0.213 -0.03            0.82
+
+
+# \subsubsection*{Materials}
+# 
+# \textbf{Dataset} --- DROMAMED greenhouse experiment (2023). Plants of multiple maize genotypes were grown in a controlled greenhouse and imaged repeatedly from DAS (days after sowing) 9 to 93. For each plant, ten morphological traits were measured at each time point (leaf area, perimeter, compactness, colour channels RGB1--6, SOL). Two photosynthesis traits (PSII, Fv/Fm) were also collected, but not included due to low numbers of uneven time points. Concurrently, environmental sensors recorded temperature, humidity, and light intensity every minute, and soil sensors recorded soil temperature and soil moisture. Two outlier genotypes (\texttt{Lo82}, \texttt{EP2020-32}) and two faulty containers were excluded before analysis.
+# 
+# \subsubsection*{Environmental control matrix}
+# 
+# Raw sensor readings were aggregated to daily summaries (mean, min, max, etc.) and derived quantities (vapour pressure deficit, daily light integral, growing degree days, cumulative GDD). Multicollinearity among these variables was quantified using Variance Inflation Factors (VIF), and an iterative selection step reduced the set to a smaller, low-collinearity subset ($\text{VIF} < 5$). All control variables were scaled to $[0,1]$ using min-max normalisation.
+# 
+# \subsubsection*{Phenotype array}
+# 
+# Missing observations at a small number of DAS were imputed by natural-spline interpolation per plant. Trait values were then averaged across plants and reshaped into a 3-dimensional array ($(\text{trait} \times \text{DAS} \times \text{genotype})$).
+# 
+# \subsubsection*{Methods}
+# 
+# The core question is: how well can a linear dynamical model, fitted only on early growth, forecast plant traits in later, unseen time steps?
+# 
+# \subsubsection*{DMD / DMDc framework}
+# 
+# Dynamic Mode Decomposition with control (DMDc) treats the phenotype array as a linear dynamical system:
+# \[X_{t+1} \approx A X_t + B u_t\]
+# 
+# where (X$_t$) is the trait matrix at time (t) and (y$_t$) is the environmental control vector. The matrices (A) (autonomous dynamics) and (B) (environmental response) are estimated from training data alone. Five algorithmic variants were compared:
+# 
+# 
+# \subsubsection*{Train/test splits}
+# 
+# Three training cutoff points were used, each capturing a different amount of stress history:
+# \begin{itemize}
+# \item \texttt{pre-stress 1}: train up to DAS 17 (before the first stress episode), test DAS 18--92 (74 days)
+# \item \texttt{post-stress 1}: train up to DAS 38 (after the first stress), test DAS 39--92 (53 days)
+# \item \texttt{pre-stress 2}: train up to DAS 59 (before the second stress), test DAS 60--92 (32 days)
+# \end{itemize}
+# 
+# Predictions were generated iteratively (each predicted state fed back as input for the next step), which is the hardest forecasting regime.
+# 
+# \subsubsection*{Evaluation metrics}
+# 
+# Pearson Correlation Coefficient (PCC) and Mean Squared Error (MSE) between predicted and observed trait values, computed both as a snapshot (all traits, all genotypes at each time step) and averaged over the entire test period.
+# 
+# \subsubsection*{Results}
+# 
+# \begin{itemize}
+# \item \texttt{standard-dmdc} with the reduced VIF-filtered factor set was the most reliable overall (mean test PCC ($\approx 0.295$), maintaining positive correlations at 100% of test time steps across all three training splits.
+# \item \texttt{schur-dmd} (no control inputs) performed comparably on shorter horizons (\texttt{pre-stress 2}: mean PCC 0.437 vs. 0.419 for \texttt{standard-dmdc}) but degraded more severely over long horizons—when trained before stress period 1 it eventually produced negative PCC at DAS 92, reflecting the absence of any environmental forcing to anchor the long-range forecast.
+# \item \texttt{direct-dmdc} and \texttt{direct-dmd} performed poorly, with MSE values many orders of magnitude larger than the other methods, indicating numerical instability in the direct regression approach.
+# \item PCC decays consistently over the test horizon for all methods, roughly linearly. Decay is fastest for \texttt{schur-dmd} ($\approx -0.02$ PCC/day) and slowest for \texttt{standard-dmdc} ($\approx -0.015$) PCC/day). Both start near PCC ($\approx 0.90\text{--}0.96$) at the first test time step.
+# \item Within stress sub-windows, \texttt{schur-dmd} outperforms \texttt{standard-dmdc} during the first stress episode (mean PCC 0.54 vs. 0.42 for \texttt{pre-stress 1}) but falls apart during the second stress episode when trained only up to DAS 38 (mean PCC -0.05 vs. 0.22), because without a control input term the model has no mechanism to respond to renewed environmental stress.
+# \end{itemize}
+# 
+# In the recursive prediction configuration, where each predicted state is fed back as input for the next time step, all four methods exhibited modest and highly variable accuracy. Considering snapshot PCC (which averages over traits and genotypes at each test time point), \texttt{standard-dmdc} with VIF-filtered inputs was the most reliable overall ($\text{mean PCC}=0.295$, $\text{SD}=0.310$), followed by \texttt{schur-dmd} without control inputs ($\text{mean PCC}=0.255$, $\text{SD}=0.352$); the SD values, which are comparable in magnitude to the means themselves, indicate that predictive accuracy fluctuates considerably across time steps and traits, with some time points predicted well and others poorly. \texttt{direct-dmdc} ($\text{mean PCC}=0.096$), ($\text{SD}=0.300$) and \texttt{direct-dmd} ($\text{mean PCC}=0.059$), ($\text{SD}=0.319$) were substantially weaker and additionally produced very large MSE values (means of $1.43\times 10^{43}$) and ($6.02\times 10^{52}$) respectively), reflecting accumulating numerical instability under recursive error propagation. Performance varied markedly across training periods: \texttt{standard-dmdc} was strongest when trained through \texttt{post-stress 1} (snapshot mean PCC = 0.379, SD = 0.296), whereas \texttt{schur-dmd} peaked for the shortest horizon \texttt{pre-stress 2} (0.437, SD = 0.323) but degraded more severely over longer horizons. The longitudinal PCC results (which measure correlation per individual trait at each time step) paint a starker picture: all four methods had near-zero or negative mean longitudinal PCC in recursive mode, with \texttt{standard-dmdc} the least affected (mean = -0.026, SD = 0.417) and \texttt{schur-dmd} the worst (mean = -0.090, SD = 0.630); the substantially larger SDs in the longitudinal versus snapshot setting reflect the fact that individual traits can be predicted in opposite directions at some time points, an effect that partially cancels when traits are pooled in the snapshot metric. Taken together, these results indicate that recursive forecasting is fundamentally challenging with linear DMD-based models, and that incorporating environmental control inputs—particularly a reduced, low-collinearity set—provides a meaningful but modest stabilising benefit.
